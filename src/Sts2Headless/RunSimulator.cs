@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Collections;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Context;
@@ -145,8 +146,10 @@ internal class LocLookup
             var zh = _zhs.GetValueOrDefault(table)?.GetValueOrDefault(key);
             if (zh != null) return StripBBCode(zh);
         }
-        var en = _eng.GetValueOrDefault(table)?.GetValueOrDefault(key) ?? key;
-        return StripBBCode(en);
+        var en = _eng.GetValueOrDefault(table)?.GetValueOrDefault(key);
+        if (en != null) return StripBBCode(en);
+        var fallback = RunSimulator.GetLocalizationFallbackValue(table, key);
+        return StripBBCode(fallback ?? key);
     }
 
     // Convenience helpers using ModelId
@@ -188,6 +191,8 @@ internal class LocLookup
 public class RunSimulator
 {
     private const int CurrentSaveSchemaVersion = 14;
+    private static readonly object _locBackfillLock = new();
+    private static bool _locBackfillApplied;
     private RunState? _runState;
     private static bool _modelDbInitialized;
     private static readonly InlineSynchronizationContext _syncCtx = new();
@@ -1124,7 +1129,7 @@ public class RunSimulator
 
         var entry = allEntries[idx];
         if (!entry.IsStocked) return Error("Card already purchased");
-        if (player.Gold < entry.Cost) return Error("Not enough gold");
+        if (player.Gold < entry.Cost) return InvalidAction("Not enough gold");
 
         try
         {
@@ -1150,7 +1155,7 @@ public class RunSimulator
 
         var entry = entries[idx];
         if (!entry.IsStocked) return Error("Relic already purchased");
-        if (player.Gold < entry.Cost) return Error("Not enough gold");
+        if (player.Gold < entry.Cost) return InvalidAction("Not enough gold");
 
         try
         {
@@ -1176,7 +1181,7 @@ public class RunSimulator
 
         var entry = entries[idx];
         if (!entry.IsStocked) return Error("Potion already purchased");
-        if (player.Gold < entry.Cost) return Error("Not enough gold");
+        if (player.Gold < entry.Cost) return InvalidAction("Not enough gold");
 
         try
         {
@@ -1200,7 +1205,7 @@ public class RunSimulator
 
         var removal = merchantRoom.Inventory.CardRemovalEntry;
         if (removal == null) return Error("No card removal available");
-        if (player.Gold < removal.Cost) return Error("Not enough gold");
+        if (player.Gold < removal.Cost) return InvalidAction("Not enough gold");
 
         try
         {
@@ -2707,6 +2712,8 @@ public class RunSimulator
         }
         Console.Error.WriteLine($"[INFO] ModelDb: {registered} registered, {failed} failed out of {subtypes.Count}");
 
+        BackfillMissingLocalizationEntries();
+
         // Initialize net ID serialization cache (needed for combat actions)
         try
         {
@@ -2717,6 +2724,136 @@ public class RunSimulator
         {
             Console.Error.WriteLine($"[WARN] ModelIdSerializationCache.Init: {ex.Message}");
         }
+    }
+
+    private static void BackfillMissingLocalizationEntries()
+    {
+        lock (_locBackfillLock)
+        {
+            if (_locBackfillApplied) return;
+            _locBackfillApplied = true;
+        }
+
+        try
+        {
+            var locManager = LocManager.Instance;
+            if (locManager == null)
+            {
+                Console.Error.WriteLine("[WARN] Loc backfill skipped: LocManager.Instance is null");
+                return;
+            }
+
+            var tablesField = typeof(LocManager).GetField("_tables",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            if (tablesField?.GetValue(locManager) is not Dictionary<string, LocTable> tables)
+            {
+                Console.Error.WriteLine("[WARN] Loc backfill skipped: _tables not available");
+                return;
+            }
+
+            var contentByIdField = typeof(ModelDb).GetField("_contentById",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            if (contentByIdField?.GetValue(null) is not IDictionary contentById)
+            {
+                Console.Error.WriteLine("[WARN] Loc backfill skipped: ModelDb._contentById not available");
+                return;
+            }
+
+            var injected = new List<string>();
+            foreach (DictionaryEntry entry in contentById)
+            {
+                var model = entry.Value;
+                if (model == null) continue;
+                if (model is CardModel card)
+                {
+                    InjectLocalizationEntries(tables, "cards", card.Id.Entry, "title", "description", injected);
+                }
+                else if (model is RelicModel relic)
+                {
+                    InjectLocalizationEntries(tables, "relics", relic.Id.Entry, "title", "description", injected);
+                }
+                else if (model is PotionModel potion)
+                {
+                    InjectLocalizationEntries(tables, "potions", potion.Id.Entry, "title", "description", injected);
+                }
+                else if (model is PowerModel power)
+                {
+                    InjectLocalizationEntries(tables, "powers", power.Id.Entry, "title", "description", injected);
+                }
+                else if (model is MonsterModel monster)
+                {
+                    InjectLocalizationEntries(tables, "monsters", monster.Id.Entry, "name", injected);
+                }
+            }
+
+            Console.Error.WriteLine($"[INFO] Loc backfill injected {injected.Count} missing entries");
+            foreach (var key in injected.Take(10))
+            {
+                Console.Error.WriteLine($"[INFO] Loc backfill key: {key}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[WARN] Loc backfill failed: {ex.Message}");
+        }
+    }
+
+    private static void InjectLocalizationEntries(
+        Dictionary<string, LocTable> tables,
+        string tableName,
+        string entryId,
+        params object[] suffixAndSink)
+    {
+        if (!tables.TryGetValue(tableName, out var table)) return;
+
+        var sink = suffixAndSink.LastOrDefault() as List<string>;
+        var suffixes = suffixAndSink.Take(suffixAndSink.Length - (sink != null ? 1 : 0))
+            .OfType<string>()
+            .ToArray();
+
+        if (suffixes.Length == 0) return;
+
+        var dataField = typeof(LocTable).GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
+            .FirstOrDefault(f => typeof(IDictionary<string, string>).IsAssignableFrom(f.FieldType)
+                || typeof(Dictionary<string, string>).IsAssignableFrom(f.FieldType));
+        if (dataField?.GetValue(table) is not IDictionary<string, string> data) return;
+
+        foreach (var suffix in suffixes)
+        {
+            var key = $"{entryId}.{suffix}";
+            if (data.ContainsKey(key)) continue;
+
+            var value = GetLocalizationFallbackValue(tableName, key);
+            if (value == null) continue;
+
+            data[key] = value;
+            sink?.Add($"{tableName}.{key}");
+        }
+    }
+
+    internal static string? GetLocalizationFallbackValue(string table, string key)
+    {
+        var suffixIndex = key.LastIndexOf('.');
+        if (suffixIndex <= 0 || suffixIndex >= key.Length - 1) return null;
+
+        var entryId = key[..suffixIndex];
+        var suffix = key[(suffixIndex + 1)..];
+
+        return suffix switch
+        {
+            "title" or "name" => HumanizeLocalizationId(entryId),
+            "description" => "",
+            _ => null,
+        };
+    }
+
+    internal static string HumanizeLocalizationId(string entryId)
+    {
+        return string.Join(" ", entryId
+            .Split('_', StringSplitOptions.RemoveEmptyEntries)
+            .Select(part => part.Length == 0
+                ? part
+                : char.ToUpperInvariant(part[0]) + part[1..].ToLowerInvariant()));
     }
 
     private Player? CreatePlayer(string characterName)
@@ -3327,6 +3464,9 @@ public class RunSimulator
 
     private static Dictionary<string, object?> Error(string message) =>
         new() { ["type"] = "error", ["message"] = message };
+
+    private static Dictionary<string, object?> InvalidAction(string message) =>
+        new() { ["type"] = "invalid_action", ["message"] = message };
 
     private static Dictionary<string, object?> ErrorWithTrace(string context, Exception ex)
     {

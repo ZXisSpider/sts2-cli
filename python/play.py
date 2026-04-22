@@ -3,8 +3,9 @@
 sts2-cli interactive player — play Slay the Spire 2 in your terminal.
 
 Usage:
-    python3 play.py                    # Interactive mode (you play)
-    python3 play.py --auto             # Auto-play with simple AI
+    python3 play.py                    # LLM mode (DeepSeek plays)
+    python3 play.py --manual           # Interactive mode (you play)
+    python3 play.py --auto             # Compatibility alias for LLM mode
     python3 play.py --seed myseed      # Fixed seed for reproducibility
     python3 play.py --character Silent  # Choose character
 """
@@ -16,6 +17,7 @@ import os
 import argparse
 import random
 from game_log import GameLogger
+from llm_agent import DeepSeekAgent, LlmAgentError
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROJECT = os.path.join(ROOT, "src", "Sts2Headless", "Sts2Headless.csproj")
@@ -1265,12 +1267,13 @@ def _writeback_continue_save(send_fn, native_save_path):
         print(f"  {c(t('Save failed:','存档写入失败:'), 'red')} {result.get('message','?')}")
 
 
-def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
+def play(character="Ironclad", seed=None, mode="llm", ascension=0, log=True,
          load_path=None, native_save_path=None):
     actual_seed = seed or f"cli_{random.randint(1000,9999)}"
     replay_actions = None
     restart_requested = False
     quit_sent = False
+    llm_mode = mode == "llm"
 
     if load_path:
         character, actual_seed, replay_actions = _load_game(load_path)
@@ -1279,6 +1282,9 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
 
     logger = GameLogger(character, actual_seed, enabled=log)
     action_log = []
+    llm_agent = None
+    if llm_mode:
+        llm_agent = DeepSeekAgent(logger=logger)
     proc = subprocess.Popen(
         [DOTNET, "run", "--no-build", "--project", PROJECT],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1302,6 +1308,16 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
         proc.stdin.write(json.dumps(cmd) + "\n")
         proc.stdin.flush()
         return read()
+
+    def take_llm_action(cur_state):
+        if not llm_agent:
+            raise LlmAgentError("LLM mode is not initialized")
+        decision = llm_agent.decide(cur_state)
+        return send({
+            "cmd": "action",
+            "action": decision["action"],
+            "args": decision.get("args", {}),
+        })
 
     # Wire send into get_input for map command
     get_input._send = send
@@ -1367,6 +1383,8 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
         else:
             asc_str = f"  {t('Ascension','渐进难度')}: {ascension}" if ascension > 0 else ""
             print(f"{t('Character','角色')}: {character}  {t('Seed','种子')}: {actual_seed}{asc_str}")
+        mode_text = t("DeepSeek LLM", "DeepSeek 代打") if llm_mode else t("Manual", "手动")
+        print(f"{t('Mode','模式')}: {mode_text}")
         print(f"{t('Type','输入')} {c('help', 'cyan')} {t('for available commands.','查看可用命令。')}\n")
 
         while True:
@@ -1374,8 +1392,17 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
                 print(t("Connection lost.","连接已断开。"))
                 break
 
+            if state.get("type") == "invalid_action":
+                print(f"  {c(t('Invalid action:','动作无效:'), 'yellow')} {state.get('message', '?')}")
+                if llm_mode:
+                    print(f"  {c(t('Retrying current decision...','正在重试当前决策...'), 'dim')}")
+                state = send({"cmd": "action", "action": "proceed"})
+                continue
+
             if state.get("type") == "error":
                 print(f"  {c(t('Error:','错误:'), 'red')} {state.get('message', '?')}")
+                if llm_mode:
+                    break
                 state = send({"cmd": "action", "action": "proceed"})
                 continue
 
@@ -1410,7 +1437,7 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
 
                 print(f"{'═' * 60}")
 
-                if auto:
+                if llm_mode:
                     break
 
                 print(f"\n  {c('q', 'cyan')} {t('Quit','退出')}    {c('n', 'cyan')} {t('New run','开始新一局')}")
@@ -1423,109 +1450,89 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
             elif dec == "map_select":
                 _writeback_continue_save(send, native_save_path)
                 show_map(state, send_fn=send)
-                choices = state.get("choices", [])
-
-                if auto:
-                    if len(choices) == 1:
-                        pick = choices[0]
-                    else:
-                        p = state.get("player", {})
-                        hp_ratio = p.get("hp", 1) / max(p.get("max_hp", 1), 1)
-                        if hp_ratio < 0.4:
-                            pick = next((ch for ch in choices if ch["type"] == "RestSite"), choices[0])
-                        else:
-                            pick = choices[0]
+                if llm_mode:
+                    state = take_llm_action(state)
                 else:
+                    choices = state.get("choices", [])
                     valid = {str(i): ch for i, ch in enumerate(choices)}
                     key = get_input(t("Choose path [number]", "选择路径 [编号]"), set(valid.keys()), state=state)
                     pick = valid[key]
-
-                state = send({"cmd": "action", "action": "select_map_node",
-                             "args": {"col": pick["col"], "row": pick["row"]}})
+                    state = send({"cmd": "action", "action": "select_map_node",
+                                 "args": {"col": pick["col"], "row": pick["row"]}})
 
             elif dec == "combat_play":
                 show_combat(state)
-                hand = state.get("hand", [])
-                enemies = state.get("enemies", [])
-                energy = state.get("energy", 0)
-
-                valid = {"e": "end_turn"}
-                for card in hand:
-                    if card.get("can_play") and card.get("cost", 99) <= energy:
-                        valid[str(card["index"])] = card
-                # Add potion shortcuts
-                for pot in state.get("player", {}).get("potions", []):
-                    if pot:
-                        valid[f"p{pot['index']}"] = f"potion_{pot['index']}"
-
-                if auto:
-                    # Auto: play first playable card, or end turn
-                    playable = [c for c in hand if c.get("can_play") and c.get("cost", 99) <= energy]
-                    if playable:
-                        card = playable[0]
-                        choice = str(card["index"])
-                    else:
-                        choice = "e"
+                if llm_mode:
+                    state = take_llm_action(state)
                 else:
+                    hand = state.get("hand", [])
+                    enemies = state.get("enemies", [])
+                    energy = state.get("energy", 0)
+
+                    valid = {"e": "end_turn"}
+                    for card in hand:
+                        if card.get("can_play") and card.get("cost", 99) <= energy:
+                            valid[str(card["index"])] = card
+                    # Add potion shortcuts
+                    for pot in state.get("player", {}).get("potions", []):
+                        if pot:
+                            valid[f"p{pot['index']}"] = f"potion_{pot['index']}"
+
                     choice = get_input(t("Play card [index], (e)nd turn, (p0) potion", "出牌 [编号], (e)结束回合, (p0)药水"), set(valid.keys()) | {"help"}, state=state)
                     if choice == "help":
                         print(f"  {t('Enter card index, e=end turn, p0=use potion 0', '输入卡牌编号，e=结束回合，p0=使用药水0')}")
                         continue
 
-                if choice == "e":
-                    # Track hand before end_turn to detect added status cards
-                    old_hand_names = [n(cd.get("name","?")) for cd in hand]
-                    old_discard = state.get("discard_pile_count", 0)
-                    state = send({"cmd": "action", "action": "end_turn"})
-                    # Show status cards added (new cards in hand/discard that weren't there)
-                    if state and state.get("decision") == "combat_play":
-                        new_hand = state.get("hand", [])
-                        new_discard = state.get("discard_pile_count", 0)
-                        status_cards = [n(cd.get("name","?")) for cd in new_hand if cd.get("type") in ("Status", "Curse")]
-                        if status_cards:
-                            from collections import Counter
-                            sc_str = ", ".join(f"{c(name, 'red')}" for name in status_cards)
-                            print(f"  ⚠ {t('Status cards in hand:','手牌中的状态牌:')}: {sc_str}")
-                elif choice.startswith("p") and choice[1:].isdigit():
-                    # Use potion
-                    pidx = int(choice[1:])
-                    args = {"potion_index": pidx}
-                    # Ask for target if needed
-                    if enemies:
-                        tgt = get_input("Target enemy [index] or self (s)", state=state)
-                        if tgt != "s" and tgt.isdigit():
-                            args["target_index"] = int(tgt)
-                    state = send({"cmd": "action", "action": "use_potion", "args": args})
-                else:
-                    card = valid[choice]
-                    args = {"card_index": card["index"]}
-                    if card.get("target_type") == "AnyEnemy":
-                        if len(enemies) == 1:
-                            args["target_index"] = enemies[0]["index"]
-                        elif auto:
-                            args["target_index"] = min(enemies, key=lambda e: e.get("hp", 999))["index"]
-                        else:
-                            tgt = get_input("Target enemy [index]",
-                                           {str(e["index"]) for e in enemies})
-                            args["target_index"] = int(tgt)
-                    state = send({"cmd": "action", "action": "play_card", "args": args})
+                    if choice == "e":
+                        # Track hand before end_turn to detect added status cards
+                        old_hand_names = [n(cd.get("name","?")) for cd in hand]
+                        old_discard = state.get("discard_pile_count", 0)
+                        state = send({"cmd": "action", "action": "end_turn"})
+                        # Show status cards added (new cards in hand/discard that weren't there)
+                        if state and state.get("decision") == "combat_play":
+                            new_hand = state.get("hand", [])
+                            new_discard = state.get("discard_pile_count", 0)
+                            status_cards = [n(cd.get("name","?")) for cd in new_hand if cd.get("type") in ("Status", "Curse")]
+                            if status_cards:
+                                from collections import Counter
+                                sc_str = ", ".join(f"{c(name, 'red')}" for name in status_cards)
+                                print(f"  ⚠ {t('Status cards in hand:','手牌中的状态牌:')}: {sc_str}")
+                    elif choice.startswith("p") and choice[1:].isdigit():
+                        # Use potion
+                        pidx = int(choice[1:])
+                        args = {"potion_index": pidx}
+                        # Ask for target if needed
+                        if enemies:
+                            tgt = get_input("Target enemy [index] or self (s)", state=state)
+                            if tgt != "s" and tgt.isdigit():
+                                args["target_index"] = int(tgt)
+                        state = send({"cmd": "action", "action": "use_potion", "args": args})
+                    else:
+                        card = valid[choice]
+                        args = {"card_index": card["index"]}
+                        if card.get("target_type") == "AnyEnemy":
+                            if len(enemies) == 1:
+                                args["target_index"] = enemies[0]["index"]
+                            else:
+                                tgt = get_input("Target enemy [index]",
+                                               {str(e["index"]) for e in enemies})
+                                args["target_index"] = int(tgt)
+                        state = send({"cmd": "action", "action": "play_card", "args": args})
 
             elif dec == "card_reward":
                 show_card_reward(state)
-                cards = state.get("cards", [])
-                valid = {str(c["index"]): c for c in cards}
-                valid["s"] = None  # skip
-
-                if auto:
-                    choice = "0" if cards else "s"
+                if llm_mode:
+                    state = take_llm_action(state)
                 else:
+                    cards = state.get("cards", [])
+                    valid = {str(c["index"]): c for c in cards}
+                    valid["s"] = None  # skip
                     choice = get_input(t("Pick card [index] or (s)kip", "选择卡牌 [编号] 或 (s)跳过"), set(valid.keys()), state=state)
-
-                if choice == "s":
-                    state = send({"cmd": "action", "action": "skip_card_reward"})
-                else:
-                    state = send({"cmd": "action", "action": "select_card_reward",
-                                 "args": {"card_index": int(choice)}})
+                    if choice == "s":
+                        state = send({"cmd": "action", "action": "skip_card_reward"})
+                    else:
+                        state = send({"cmd": "action", "action": "select_card_reward",
+                                     "args": {"card_index": int(choice)}})
 
             elif dec == "bundle_select":
                 print(f"\n{'─' * 60}")
@@ -1545,12 +1552,12 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
                         if cd_desc:
                             print(f"      {c(cd_desc, 'dim')}")
                 valid = {str(b["index"]): b for b in bundles}
-                if auto:
-                    choice = "0"
+                if llm_mode:
+                    state = take_llm_action(state)
                 else:
                     choice = get_input(t("Choose pack [index]", "选择卡牌包 [编号]"), set(valid.keys()), state=state)
-                state = send({"cmd": "action", "action": "select_bundle",
-                             "args": {"bundle_index": int(choice)}})
+                    state = send({"cmd": "action", "action": "select_bundle",
+                                 "args": {"bundle_index": int(choice)}})
 
             elif dec == "card_select":
                 print(f"\n{'─' * 60}")
@@ -1583,17 +1590,16 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
                 # Save state before selection to show diff
                 old_deck_cards = [n(cd.get("name","?")) for cd in state.get("player",{}).get("deck",[])]
 
-                if auto:
-                    choice = "0"
+                if llm_mode:
+                    state = take_llm_action(state)
                 else:
                     choice = get_input(t("Choose card(s) [index] or (s)kip", "选择卡牌 [编号] 或 (s)跳过"), set(valid.keys()), state=state)
-
-                if choice == "s":
-                    state = send({"cmd": "action", "action": "skip_select"})
-                else:
-                    # Support comma-separated indices
-                    state = send({"cmd": "action", "action": "select_cards",
-                                 "args": {"indices": choice}})
+                    if choice == "s":
+                        state = send({"cmd": "action", "action": "skip_select"})
+                    else:
+                        # Support comma-separated indices
+                        state = send({"cmd": "action", "action": "select_cards",
+                                     "args": {"indices": choice}})
 
                 # Show what changed
                 if state and state.get("player"):
@@ -1612,45 +1618,37 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
             elif dec == "shop":
                 show_shop(state)
 
-                if auto:
-                    choice = "leave"
+                if llm_mode:
+                    state = take_llm_action(state)
                 else:
                     choice = get_input(t("Buy [index/r0/p0/rm] or (leave)", "购买 [编号/r0/p0/rm] 或 (leave)离开"), state=state)
-
-                if choice == "leave":
-                    state = send({"cmd": "action", "action": "leave_room"})
-                elif choice == "rm":
-                    state = send({"cmd": "action", "action": "remove_card"})
-                elif choice.startswith("r"):
-                    state = send({"cmd": "action", "action": "buy_relic",
-                                 "args": {"relic_index": int(choice[1:])}})
-                elif choice.startswith("p"):
-                    state = send({"cmd": "action", "action": "buy_potion",
-                                 "args": {"potion_index": int(choice[1:])}})
-                else:
-                    state = send({"cmd": "action", "action": "buy_card",
-                                 "args": {"card_index": int(choice)}})
+                    if choice == "leave":
+                        state = send({"cmd": "action", "action": "leave_room"})
+                    elif choice == "rm":
+                        state = send({"cmd": "action", "action": "remove_card"})
+                    elif choice.startswith("r"):
+                        state = send({"cmd": "action", "action": "buy_relic",
+                                     "args": {"relic_index": int(choice[1:])}})
+                    elif choice.startswith("p"):
+                        state = send({"cmd": "action", "action": "buy_potion",
+                                     "args": {"potion_index": int(choice[1:])}})
+                    else:
+                        state = send({"cmd": "action", "action": "buy_card",
+                                     "args": {"card_index": int(choice)}})
 
             elif dec == "rest_site":
                 show_rest_site(state)
-                options = state.get("options", [])
-                enabled = [o for o in options if o.get("is_enabled")]
-                valid = {str(o["index"]): o for o in enabled}
-
-                if auto:
-                    hp = state.get("player", {}).get("hp", 1)
-                    mhp = state.get("player", {}).get("max_hp", 1)
-                    heal = next((o for o in enabled if o.get("option_id") == "HEAL"), None)
-                    smith = next((o for o in enabled if o.get("option_id") == "SMITH"), None)
-                    pick = (heal if hp < mhp * 0.7 else smith) or (heal or (enabled[0] if enabled else None))
-                    choice = str(pick["index"]) if pick else "0"
+                if llm_mode:
+                    state = take_llm_action(state)
                 else:
+                    options = state.get("options", [])
+                    enabled = [o for o in options if o.get("is_enabled")]
+                    valid = {str(o["index"]): o for o in enabled}
                     choice = get_input(t("Choose option [index]", "选择 [编号]"), set(valid.keys()), state=state)
-
-                state = send({"cmd": "action", "action": "choose_option",
-                             "args": {"option_index": int(choice)}})
-                if state and state.get("type") == "error":
-                    state = send({"cmd": "action", "action": "leave_room"})
+                    state = send({"cmd": "action", "action": "choose_option",
+                                 "args": {"option_index": int(choice)}})
+                    if state and state.get("type") == "error":
+                        state = send({"cmd": "action", "action": "leave_room"})
 
             elif dec == "event_choice":
                 show_event(state)
@@ -1667,18 +1665,17 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
                 old_max_hp = state.get("player",{}).get("max_hp", 0)
                 old_gold = state.get("player",{}).get("gold", 0)
 
-                if auto:
-                    choice = str(unlocked[0]["index"]) if unlocked else "leave"
+                if llm_mode:
+                    state = take_llm_action(state)
                 else:
                     choice = get_input(t("Choose option [index] or (leave)", "选择 [编号] 或 (leave)离开"), set(valid.keys()), state=state)
-
-                if choice == "leave":
-                    state = send({"cmd": "action", "action": "leave_room"})
-                else:
-                    state = send({"cmd": "action", "action": "choose_option",
-                                 "args": {"option_index": int(choice)}})
-                    if state and state.get("type") == "error":
+                    if choice == "leave":
                         state = send({"cmd": "action", "action": "leave_room"})
+                    else:
+                        state = send({"cmd": "action", "action": "choose_option",
+                                     "args": {"option_index": int(choice)}})
+                        if state and state.get("type") == "error":
+                            state = send({"cmd": "action", "action": "leave_room"})
 
                 # Show what changed
                 if state and state.get("player"):
@@ -1720,6 +1717,8 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
                 print(f"  {t('Unknown state:','未知状态:')} {dec}")
                 state = send({"cmd": "action", "action": "proceed"})
 
+    except LlmAgentError as exc:
+        print(f"\n  {c(t('LLM error:','LLM 错误:'), 'red')} {exc}")
     except _QuitRequested:
         quit_sent = False
         quit_save_path = _quit_with_save(native_save_path, character, actual_seed)
@@ -1765,7 +1764,8 @@ def play(character="Ironclad", seed=None, auto=False, ascension=0, log=True,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Play Slay the Spire 2 in your terminal")
-    parser.add_argument("--auto", action="store_true", help="Auto-play with simple AI")
+    parser.add_argument("--auto", action="store_true", help="Compatibility alias for LLM auto-play")
+    parser.add_argument("--manual", action="store_true", help="Play manually in the terminal")
     parser.add_argument("--seed", type=str, default=None, help="Random seed")
     parser.add_argument("--character", type=str, default="Ironclad",
                        choices=["Ironclad", "Silent", "Defect", "Regent", "Necrobinder"],
@@ -1834,17 +1834,17 @@ if __name__ == "__main__":
 
     ensure_setup()
     next_seed = args.seed
-    next_auto = args.auto
+    next_mode = "manual" if args.manual else "llm"
     next_load_path = load_path
     next_native_save_path = native_save_path
     while True:
-        restart = play(character=args.character, seed=next_seed, auto=next_auto,
+        restart = play(character=args.character, seed=next_seed, mode=next_mode,
                        ascension=args.ascension, log=not args.no_log,
                        load_path=next_load_path,
                        native_save_path=next_native_save_path)
         if not restart:
             break
         next_seed = None
-        next_auto = False
+        next_mode = "manual"
         next_load_path = None
         next_native_save_path = None

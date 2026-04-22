@@ -79,6 +79,19 @@ class GameLogger:
         self._file.write(json.dumps(entry, ensure_ascii=False) + "\n")
         self._file.flush()
 
+    def log_event(self, event_type: str, data: dict):
+        """Log an auxiliary event such as LLM requests/responses."""
+        if not self.enabled or not self._file:
+            return
+        entry = {
+            "step": self._step,
+            "ts": datetime.now().isoformat(),
+            "type": event_type,
+            "data": data,
+        }
+        self._file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        self._file.flush()
+
     def close(self):
         if self._file:
             self._file.close()
