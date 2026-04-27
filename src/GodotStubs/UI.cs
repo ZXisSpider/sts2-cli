@@ -371,11 +371,34 @@ public class AnimationPlayer : Node
     public void Stop(bool keepState = false) { }
 }
 
-// Particles
+// Particles — Godot 4 GpuParticles2D. Headless stub: properties round-trip
+// values so generated setters/getters bind, but no rendering happens.
 public class GpuParticles2D : Node2D
 {
+    public enum DrawOrderEnum { Index, Lifetime, ReverseLifetime }
+
     public bool Emitting { get; set; }
+    public int Amount { get; set; } = 8;
+    public double Lifetime { get; set; } = 1.0;
+    public bool OneShot { get; set; }
+    public double Preprocess { get; set; }
+    public double SpeedScale { get; set; } = 1.0;
+    public double ExplosivenessRatio { get; set; }
+    public double RandomnessRatio { get; set; }
+    public int FixedFps { get; set; }
+    public bool FractDelta { get; set; } = true;
+    public bool LocalCoords { get; set; }
+    public DrawOrderEnum DrawOrder { get; set; } = DrawOrderEnum.Index;
     public Material? ProcessMaterial { get; set; }
+    public Texture2D? Texture { get; set; }
+    public Rect2 VisibilityRect { get; set; }
+    public bool TrailEnabled { get; set; }
+    public double TrailLifetime { get; set; } = 0.3;
+    public int TrailSections { get; set; } = 8;
+    public int TrailSectionSubdivisions { get; set; } = 4;
+
+    public void Restart() { Emitting = true; }
+    public void EmitParticle(Transform2D xform, Vector2 velocity, Color color, Color custom, uint flags) { }
 }
 
 // Sprite
